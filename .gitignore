@@ -1,0 +1,14 @@
+# Dependency
+node_modules/
+venv/
+__pycache__/
+
+# OS / Temp Files
+.DS_Store
+Thumbs.db
+private_key.pem
+*.sdp
+
+# Electron/App Temp
+dist/
+/tmp/sendcript_previews/

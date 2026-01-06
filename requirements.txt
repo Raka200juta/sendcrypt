@@ -1,0 +1,6 @@
+cryptography
+pillow
+fpdf2
+python-docx
+pynacl
+pypdf
