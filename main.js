@@ -4,27 +4,33 @@ const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
 const net = require('net');
+const crypto = require('crypto');
 
 let mainWindow;
 let senderServer;
 let receiverSocket;
 
+// Penyimpanan sementara untuk Handshake
+let ephemeralKeyPair;
+let sharedSecret;
+
+const getPythonPath = () => {
+    const venvPath = path.join(__dirname, 'venv');
+    if (process.platform === 'win32') return path.join(venvPath, 'Scripts', 'python.exe');
+    return path.join(venvPath, 'bin', 'python');
+};
+
 function createWindow() {
     mainWindow = new BrowserWindow({
-        width: 1200,
-        height: 850,
+        width: 1200, height: 850,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
             contextIsolation: true,
-            webSecurity: false, // Penting agar iframe bisa muat file PDF lokal
+            webSecurity: false, 
         },
     });
-
-    // Fitur Keamanan: Mencegah screenshot & screen recording
     mainWindow.setContentProtection(true);
-
-    // Sesuaikan dengan port dev server Vite kamu
     mainWindow.loadURL('http://localhost:5173');
 }
 
@@ -33,12 +39,19 @@ ipcMain.handle('get-local-ip', () => {
     const interfaces = os.networkInterfaces();
     for (const name of Object.keys(interfaces)) {
         for (const iface of interfaces[name]) {
-            if (iface.family === 'IPv4' && !iface.internal) {
-                return iface.address;
-            }
+            if (iface.family === 'IPv4' && !iface.internal) return iface.address;
         }
     }
     return '127.0.0.1';
+});
+
+ipcMain.handle('clear-preview-session', () => {
+    const workDir = path.join(os.tmpdir(), 'sendcript_previews');
+    const receivedSdp = path.join(os.tmpdir(), 'received_file.sdp');
+    if (fs.existsSync(workDir)) fs.rmSync(workDir, { recursive: true, force: true });
+    if (fs.existsSync(receivedSdp)) fs.unlinkSync(receivedSdp);
+    sharedSecret = null;
+    return true;
 });
 
 // --- LOGIKA PENGIRIM (SENDER) ---
@@ -47,53 +60,86 @@ ipcMain.handle('start-sender-server', () => {
     
     senderServer = net.createServer((socket) => {
         receiverSocket = socket;
-        mainWindow.webContents.send('transfer-status', "Penerima terhubung!");
+        // Optimalisasi untuk Kaspersky: Matikan algoritma Nagle
+        socket.setNoDelay(true);
+        console.log("Penerima terhubung.");
+
+        socket.on('data', (data) => {
+            const msg = data.toString();
+            if (msg.startsWith("HANDSHAKE_PUBKEY:")) {
+                const receiverPubKeyBase64 = msg.replace("HANDSHAKE_PUBKEY:", "").trim();
+                const receiverPubKey = crypto.createPublicKey({
+                    key: Buffer.from(receiverPubKeyBase64, 'base64'),
+                    format: 'der', type: 'spki'
+                });
+
+                const senderKey = crypto.generateKeyPairSync('x25519');
+                sharedSecret = crypto.diffieHellman({
+                    privateKey: senderKey.privateKey,
+                    publicKey: receiverPubKey
+                });
+
+                const senderPubKeyBase64 = senderKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+                socket.write(`SENDER_PUBKEY:${senderPubKeyBase64}\n`);
+                
+                mainWindow.webContents.send('transfer-status', "Jalur Aman Terbentuk!");
+            }
+        });
     });
 
-    senderServer.listen(8080, '0.0.0.0', () => {
-        console.log("Server pengirim aktif di port 8080");
-    });
+    senderServer.listen(8080, '0.0.0.0');
 });
 
 ipcMain.handle('select-file-and-send', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog({
         properties: ['openFile'],
-        filters: [{ name: 'Dokumen', extensions: ['pdf', 'docx', 'txt'] }]
+        filters: [{ name: 'Semua File', extensions: ['*'] }]
     });
 
-    if (canceled || filePaths.length === 0) return "Batal memilih file.";
+    if (canceled || filePaths.length === 0) return "Batal.";
 
     const inputPath = filePaths[0];
-    const sdpPath = inputPath + ".sdp";
-    // Sesuaikan path python venv kamu
-    const pythonPath = path.join(__dirname, 'venv', 'bin', 'python');
+    const sdpPath = path.join(os.tmpdir(), path.basename(inputPath) + ".sdp"); 
+    const pythonPath = getPythonPath();
     const scriptPath = path.join(__dirname, 'backend', 'encrypt_file.py');
 
     return new Promise((resolve) => {
-        mainWindow.webContents.send('transfer-status', "Mengenkripsi file...");
-        
+        mainWindow.webContents.send('transfer-status', "Memproses (DPI 144)...");
         const pyProcess = spawn(pythonPath, [scriptPath, inputPath, sdpPath]);
 
         let output = '';
         pyProcess.stdout.on('data', (data) => { output += data.toString(); });
-        pyProcess.stderr.on('data', (data) => { console.error("Py Error:", data.toString()); });
 
         pyProcess.on('close', (code) => {
             if (code === 0 && output.includes('ENCRYPT_SUCCESS')) {
-                const privKeyPath = output.split('|')[1].trim();
-                
-                if (receiverSocket) {
-                    const fileData = fs.readFileSync(sdpPath);
-                    // Kirim data dan tutup socket agar receiver dapat event 'end'
-                    receiverSocket.write(fileData, () => {
-                        receiverSocket.end();
-                        resolve(`Berhasil! Kunci tersimpan di: ${privKeyPath}`);
+                const privKeyPath = output.split('|')[1].trim().replace(/\r?\n|\r/g, "");
+                const realKey = fs.readFileSync(privKeyPath, 'utf-8');
+
+                if (receiverSocket && sharedSecret) {
+                    // OPTIMASI: Menggunakan Stream untuk file besar agar Kaspersky tidak mencegat paket
+                    const readStream = fs.createReadStream(sdpPath);
+                    readStream.on('data', (chunk) => {
+                        receiverSocket.write(chunk);
                     });
-                } else {
-                    resolve("Error: Penerima belum terhubung ke server kamu.");
+
+                    readStream.on('end', () => {
+                        // Gunakan nextTick untuk mengirim kunci segera setelah stream selesai
+                        process.nextTick(() => {
+                            const iv = crypto.randomBytes(12);
+                            const cipher = crypto.createCipheriv('aes-256-gcm', sharedSecret.slice(0, 32), iv);
+                            let encryptedKey = cipher.update(realKey, 'utf8', 'base64');
+                            encryptedKey += cipher.final('base64');
+                            const authTag = cipher.getAuthTag().toString('base64');
+
+                            receiverSocket.write(`SECURE_KEY_PUSH:${encryptedKey}|${iv.toString('base64')}|${authTag}\n`);
+                            receiverSocket.end();
+                            if (fs.existsSync(sdpPath)) fs.unlinkSync(sdpPath);
+                            resolve("Terkirim!");
+                        });
+                    });
                 }
             } else {
-                resolve("Gagal enkripsi. Cek terminal.");
+                resolve("Gagal.");
             }
         });
     });
@@ -102,89 +148,79 @@ ipcMain.handle('select-file-and-send', async () => {
 // --- LOGIKA PENERIMA (RECEIVER) ---
 ipcMain.handle('connect-to-sender', (event, ip) => {
     const client = new net.Socket();
+    client.setNoDelay(true); // Optimalisasi Latency
+
     const tempSdpPath = path.join(os.tmpdir(), 'received_file.sdp');
     const fileStream = fs.createWriteStream(tempSdpPath);
 
     client.connect(8080, ip, () => {
-        mainWindow.webContents.send('transfer-status', "Tersambung! Mengunduh data...");
+        ephemeralKeyPair = crypto.generateKeyPairSync('x25519');
+        const pubKeyBase64 = ephemeralKeyPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+        client.write(`HANDSHAKE_PUBKEY:${pubKeyBase64}\n`);
+        mainWindow.webContents.send('transfer-status', "Koneksi Aman...");
     });
 
     client.on('data', (data) => {
-        fileStream.write(data);
-    });
-
-    client.on('end', () => {
-        fileStream.end();
-        console.log("Transfer selesai.");
+        const msg = data.toString();
+        
+        if (msg.startsWith("SENDER_PUBKEY:")) {
+            const senderPubKeyBase64 = msg.replace("SENDER_PUBKEY:", "").trim();
+            const senderPubKey = crypto.createPublicKey({
+                key: Buffer.from(senderPubKeyBase64, 'base64'),
+                format: 'der', type: 'spki'
+            });
+            sharedSecret = crypto.diffieHellman({
+                privateKey: ephemeralKeyPair.privateKey,
+                publicKey: senderPubKey
+            });
+        } 
+        else if (msg.startsWith("SECURE_KEY_PUSH:")) {
+            try {
+                const [encKey, ivBase64, tagBase64] = msg.replace("SECURE_KEY_PUSH:", "").trim().split('|');
+                const decipher = crypto.createDecipheriv('aes-256-gcm', sharedSecret.slice(0, 32), Buffer.from(ivBase64, 'base64'));
+                decipher.setAuthTag(Buffer.from(tagBase64, 'base64'));
+                let decryptedKey = decipher.update(encKey, 'base64', 'utf8');
+                decryptedKey += decipher.final('utf8');
+                
+                mainWindow.webContents.send('auto-key-received', decryptedKey);
+            } catch (e) {
+                console.error("Gagal dekripsi kunci push.");
+            }
+        } 
+        else {
+            fileStream.write(data);
+        }
     });
 
     fileStream.on('finish', () => {
         mainWindow.webContents.send('file-received', tempSdpPath);
-        mainWindow.webContents.send('transfer-status', "File Diterima! Gunakan Private Key untuk buka.");
     });
-
-    client.on('error', (err) => {
-        mainWindow.webContents.send('transfer-status', "Koneksi Error: " + err.message);
-    });
-});
-
-// --- DEKRIPSI & VIEW ---
-ipcMain.handle('select-private-key-file', async () => {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
-        properties: ['openFile'],
-        filters: [{ name: 'Private Key', extensions: ['pem', 'txt'] }]
-    });
-
-    if (canceled || filePaths.length === 0) return null;
-
-    // Baca kunci, hapus spasi/newline agar bersih (Base64 aman)
-    const content = fs.readFileSync(filePaths[0], 'utf-8').trim();
-    return content;
 });
 
 ipcMain.handle('decrypt-and-view', async (event, sdpPath, privKeyB64) => {
     return new Promise((resolve) => {
-        const pythonPath = path.join(__dirname, 'venv', 'bin', 'python');
+        const pythonPath = getPythonPath();
         const scriptPath = path.join(__dirname, 'backend', 'decrypt_and_render.py');
         const workDir = path.join(os.tmpdir(), 'sendcript_previews');
-        
         if (!fs.existsSync(workDir)) fs.mkdirSync(workDir, { recursive: true });
 
-        // Simpan kunci ke file sementara untuk dibaca python
         const tempKeyPath = path.join(workDir, 'temp_key.txt');
         fs.writeFileSync(tempKeyPath, privKeyB64);
 
         const pyProcess = spawn(pythonPath, [scriptPath, sdpPath, tempKeyPath, workDir]);
-
         let output = '';
-        let errorOutput = '';
-
         pyProcess.stdout.on('data', (data) => { output += data.toString(); });
-        pyProcess.stderr.on('data', (data) => { errorOutput += data.toString(); });
-
         pyProcess.on('close', (code) => {
-            // Hapus file kunci sementara segera demi keamanan
             if (fs.existsSync(tempKeyPath)) fs.unlinkSync(tempKeyPath);
-
             if (code === 0 && output.includes('RENDER_SUCCESS')) {
-                const pdfPath = output.split('|')[1].trim();
+                const pdfPath = output.split('|')[1].trim().replace(/\r?\n|\r/g, "");
                 resolve({ success: true, path: pdfPath });
             } else {
-                console.error("Python Error Log:", errorOutput);
-                resolve({ success: false, error: errorOutput });
+                resolve({ success: false });
             }
         });
     });
 });
 
-// Lifecycle
 app.whenReady().then(createWindow);
-
-app.on('window-all-closed', () => {
-    // Bersihkan semua file preview saat aplikasi ditutup
-    const workDir = path.join(os.tmpdir(), 'sendcript_previews');
-    if (fs.existsSync(workDir)) {
-        fs.rmSync(workDir, { recursive: true, force: true });
-    }
-    if (process.platform !== 'darwin') app.quit();
-});
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

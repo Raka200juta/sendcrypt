@@ -35,32 +35,38 @@ def main():
         with open(key_file, 'r') as f:
             key_data = f.read().strip()
 
-        # 3. KONVERSI BASE64 KE BYTES (32 BYTES)
+        # 3. KONVERSI BASE64 KE BYTES
         try:
+            # Pastikan padding base64 benar jika ada yang terpotong
+            missing_padding = len(key_data) % 4
+            if missing_padding:
+                key_data += '=' * (4 - missing_padding)
             priv_bytes = base64.b64decode(key_data)
-            if len(priv_bytes) != 32:
-                raise ValueError(f"Kunci tidak valid! Harus 32 bytes, terbaca {len(priv_bytes)} bytes.")
         except Exception:
-            # Fallback jika ternyata kunci dikirim dalam format HEX (64 karakter)
+            # Fallback jika kunci dalam format HEX
             priv_bytes = binascii.unhexlify(key_data)
 
-        # 4. PROSES DEKRIPSI MENGGUNAKAN CORE.PY
-        # Fungsi ini akan mengembalikan path file asli (misal: .pdf)
+        if len(priv_bytes) != 32:
+            raise ValueError(f"Kunci tidak valid (32 bytes required).")
+
+        # 4. PROSES DEKRIPSI
+        # SDPCrypto akan mengembalikan path file yang sudah didekripsi (misal .pdf raster)
         decrypted_path = SDPCrypto.decrypt_from_sdp(
             recipient_private_key=priv_bytes,
             input_path=sdp_path,
             output_dir=work_dir
         )
 
-        if os.path.exists(decrypted_path):
-            # 5. BERIKAN OUTPUT KE ELECTRON
-            # RENDER_SUCCESS akan dibaca oleh main.js untuk memuat file ke iframe
-            print(f"RENDER_SUCCESS|{decrypted_path}")
+        # 5. VERIFIKASI & OUTPUT
+        if decrypted_path and os.path.exists(decrypted_path):
+            # Gunakan os.path.abspath untuk memastikan path dikenali Electron dengan baik
+            final_path = os.path.abspath(decrypted_path)
+            print(f"RENDER_SUCCESS|{final_path}")
         else:
-            print("DECRYPT_ERROR|File berhasil didekripsi tapi tidak ditemukan di disk.")
+            print("DECRYPT_ERROR|Gagal menghasilkan file output di folder preview.")
 
     except Exception as e:
-        # Kirim pesan error spesifik ke terminal Electron
+        # Kirim error ke stderr agar ditangkap oleh errorOutput di main.js
         print(f"DECRYPT_ERROR|{str(e)}", file=sys.stderr)
         sys.exit(1)
 
